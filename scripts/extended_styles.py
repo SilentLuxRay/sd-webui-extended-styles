@@ -23,6 +23,7 @@ import re
 import csv
 import json
 import shutil
+import tempfile
 import gradio as gr
 import modules.scripts as scripts
 
@@ -110,6 +111,7 @@ def scan_styles(folder):
         if head and head[0] == "name" and len(head) > 1 and head[1].startswith("prompt"):
             start = 1
         entries = {}
+        menu_files = MenuFiles(os.path.dirname(path))
         for r in rows[start:]:
             if not r:
                 continue
@@ -120,7 +122,7 @@ def scan_styles(folder):
             neg  = (r[2] if len(r) > 2 else "")
             if not name and not pos:
                 continue
-            entries[name or "(unnamed)"] = {"pos": pos, "neg": neg}
+            entries[name or "(unnamed)"] = {"pos": pos, "neg": neg, "menus": FileMenus(menu_files, pos, neg)}
         STYLES[cat] = entries
 
 def style_choices(cat):
@@ -139,6 +141,12 @@ def display_label(key):
     return "prompt" if key == "_" else key.replace("-", " ")
 
 _NAME_RE = re.compile(r"(_[A-Za-z0-9-]+|\d*)")
+
+_MENU_FILE_RE = re.compile(r'"([^"{}\r\n]+\.txt)"', re.IGNORECASE)
+
+def _menu_filename(opts):
+    match = _MENU_FILE_RE.fullmatch(opts) if opts is not None else None
+    return match.group(1) if match else None
 
 def _scan(text):
     """Top-level {prompt...} placeholders, brace-balanced (handles nesting).
@@ -192,71 +200,152 @@ def _label_tmpl(opt):
         return opt.strip(), opt.strip()
     return opt[:idx].strip(), opt[idx + 2:]
 
-def analyze(pos, neg=""):
-    """Return (order, choice_vars). order = [(kind, key)] of the unique placeholders in prompt order
-    (including the ones NESTED inside options). choice_vars = {key: master labels}."""
+class MenuFiles:
+    def __init__(self, folder):
+        self.folder = os.path.realpath(folder)
+        self.options = {}
+
+    def read(self, filename):
+        relative = filename.replace("\\", "/").lstrip("/")
+        if ":" in relative:
+            return []
+        path = os.path.realpath(os.path.join(self.folder, relative))
+        try:
+            if os.path.commonpath([self.folder, path]) != self.folder:
+                return []
+        except ValueError:
+            return []
+        cache_key = os.path.normcase(path)
+        if cache_key not in self.options:
+            rows = {}
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        label, sep, template = line.partition("=")
+                        if not sep and [part.strip().casefold() for part in line.split("|")] == ["parameter name", "prompt"]:
+                            continue
+                        if not sep:
+                            template = label
+                        if not label.strip():
+                            continue
+                        rows.setdefault(label.strip(), template.strip())
+            except (OSError, UnicodeError):
+                rows.clear()
+            self.options[cache_key] = list(rows.items())
+        return self.options[cache_key]
+
+
+class FileMenus:
+    def __init__(self, files, pos, neg):
+        self.files = files
+        self.defaults = {}
+        self.discover(pos)
+        self.discover(neg)
+
+    def discover(self, text, active=()):
+        for raw, opts, _, _ in _scan(text):
+            filename = _menu_filename(opts)
+            if filename:
+                self.defaults.setdefault(_key_from_raw(raw), filename)
+            if opts is not None:
+                options, branch = self.branches(raw, opts, active)
+                for _, template in options:
+                    self.discover(template, branch)
+
+    def branches(self, raw, opts, active):
+        filename = _menu_filename(opts) if opts is not None else self.defaults.get(_key_from_raw(raw))
+        if filename is None:
+            return _inline_options(opts), active
+        options = self.files.read(filename)
+        reference = id(options)
+        if reference in active or len(active) >= 32:
+            return [], active
+        return options, active + (reference,)
+
+
+def _inline_options(opts):
+    return [_label_tmpl(o) for o in _split_top(opts)] if opts is not None else None
+
+
+def analyze(pos, neg="", menus=None):
+    """List unique controls, including controls nested in options."""
     order, seen, choice_vars = [], set(), {}
-    def walk(text):
-        for name_raw, opts_raw, s, e in _scan(text):
-            key = _key_from_raw(name_raw)
-            if opts_raw is not None:
-                lt = [_label_tmpl(o) for o in _split_top(opts_raw)]
+    def walk(text, active=()):
+        for raw, opts, _, _ in _scan(text):
+            key = _key_from_raw(raw)
+            options, branch = menus.branches(raw, opts, active) if menus else (_inline_options(opts), active)
+            if options is not None:
+                if not options:
+                    continue
                 if key not in choice_vars:
-                    choice_vars[key] = [lab for lab, _ in lt]   # first occurrence = master
+                    choice_vars[key] = [label for label, _ in options]
                 if key not in seen:
-                    seen.add(key); order.append(("choice", key))
-                for _, tmpl in lt:
-                    walk(tmpl)                                   # nested placeholders
+                    seen.add(key)
+                    order.append(("choice", key))
+                for _, template in options:
+                    walk(template, branch)
             elif key not in seen:
-                seen.add(key); order.append(("text", key))
-    walk(pos); walk(neg)
+                seen.add(key)
+                order.append(("text", key))
+    walk(pos)
+    walk(neg)
     return order, choice_vars
+
 
 def analyze_style(cat, name):
     s = STYLES.get(cat, {}).get(name)
     if not s:
         return [], {}
-    return analyze(s["pos"], s["neg"])
+    return analyze(s["pos"], s["neg"], s["menus"])
 
-def active_keys(pos, neg, selections):
-    """Keys currently ACTIVE (visible) given the selections {key: index}: descends only into
-    the selected branches."""
-    active = set()
-    def walk(text):
-        for name_raw, opts_raw, s, e in _scan(text):
-            key = _key_from_raw(name_raw)
-            active.add(key)
-            if opts_raw is not None:
-                lt = [_label_tmpl(o) for o in _split_top(opts_raw)]
+
+def active_keys(pos, neg, selections, menus=None):
+    """List the controls visible in the selected branches."""
+    visible = set()
+    def walk(text, active=()):
+        for raw, opts, _, _ in _scan(text):
+            options, branch = menus.branches(raw, opts, active) if menus else (_inline_options(opts), active)
+            if options == []:
+                continue
+            key = _key_from_raw(raw)
+            visible.add(key)
+            if options is not None:
                 idx = selections.get(key, 0)
-                if 0 <= idx < len(lt):
-                    walk(lt[idx][1])            # only the selected branch
-    walk(pos or ""); walk(neg or "")
-    return active
+                if 0 <= idx < len(options):
+                    walk(options[idx][1], branch)
+    walk(pos)
+    walk(neg)
+    return visible
 
-def _render(text, text_vals, choice_index):
-    """Recursive substitution: for choice variables, descend ONLY into the selected branch."""
+
+def _render(text, text_vals, choice_index, menus, active=()):
     out, last = [], 0
-    for name_raw, opts_raw, s, e in _scan(text):
-        out.append(text[last:s])
-        key = _key_from_raw(name_raw)
-        if opts_raw is not None:                       # choice variable
-            lt = [_label_tmpl(o) for o in _split_top(opts_raw)]
+    for raw, opts, start, end in _scan(text):
+        out.append(text[last:start])
+        key = _key_from_raw(raw)
+        options, branch = menus.branches(raw, opts, active) if menus else (_inline_options(opts), active)
+        if options == []:
+            out.append(text[start:end])
+        elif options is not None:
             idx = choice_index.get(key, 0)
-            if 0 <= idx < len(lt):
-                out.append(_render(lt[idx][1], text_vals, choice_index))
-        elif key not in choice_index:                  # text field
-            v = text_vals.get(key, "")
-            if v.strip():
-                out.append(v)
-        last = e
+            if 0 <= idx < len(options):
+                out.append(_render(options[idx][1], text_vals, choice_index, menus, branch))
+        elif key not in choice_index:
+            value = text_vals.get(key, "")
+            if value.strip():
+                out.append(value)
+        last = end
     out.append(text[last:])
     return "".join(out)
 
-def fill(tpl, text_vals, choice_index):
+
+def fill(tpl, text_vals, choice_index, menus=None):
     if not tpl:
         return ""
-    out = _render(tpl, text_vals, choice_index)
+    out = _render(tpl, text_vals, choice_index, menus)
     out = re.sub(r"[ \t]{2,}", " ", out)            # collapse extra spaces
     out = re.sub(r"\s+([,.;])", r"\1", out)          # no space before , . ;
     out = re.sub(r"([,;])(?:\s*[,;])+", r"\1", out)  # collapse repeated , or ;
@@ -272,13 +361,13 @@ def _collect(cat, style, vals):
         return None, {}, {}
     text_list = vals[:MAXSLOTS]
     choice_list = vals[MAXSLOTS:2 * MAXSLOTS]
-    order, choice_vars = analyze(s["pos"], s["neg"])
+    order, choice_vars = analyze(s["pos"], s["neg"], s["menus"])
     text_vals, choice_index = {}, {}
     for i, (kind, key) in enumerate(order):
         if i >= MAXSLOTS:
             break
         if kind == "text":
-            v = (text_list[i] or "").strip()
+            v = (text_list[i] or "").strip() if i < len(text_list) else ""
             if v:
                 text_vals[key] = v
         else:
@@ -292,14 +381,14 @@ def build_results(cat, style, *vals):
     s, text_vals, choice_index = _collect(cat, style, vals)
     if not s:
         return "", ""
-    return fill(s["pos"], text_vals, choice_index), fill(s["neg"], text_vals, choice_index)
+    return fill(s["pos"], text_vals, choice_index, s["menus"]), fill(s["neg"], text_vals, choice_index, s["menus"])
 
 def default_results(cat, name):
     return list(build_results(cat, name, *([""] * MAXSLOTS + [None] * MAXSLOTS)))
 
 def _active_set(cat, name, selections):
     s = STYLES.get(cat, {}).get(name)
-    return active_keys(s["pos"], s["neg"], selections) if s else set()
+    return active_keys(s["pos"], s["neg"], selections, s["menus"]) if s else set()
 
 def control_updates(cat, name, selections=None):
     """FULL per-slot updates (label, choices, value reset) + visibility. A nested field/menu is
@@ -526,20 +615,19 @@ def delete_style(folder, cat, name):
 
     return True, "Style \"%s\" deleted from %s" % (name, os.path.basename(path))
 
-def move_style(folder, cat, name, delta):
-    """Move a style up (delta=-1) or down (delta=+1) by swapping it with the adjacent style
-    (----XXX---- separators stay in place). Returns (ok, message). Makes a .bak backup."""
+def move_style(cat, name, delta):
+    """Move a style by one or more positions, keeping separator rows in place."""
     name = (name or "").strip()
     if not name:
-        return False, "Error: no style selected."
+        return False, "No style selected."
     path = FILES.get(cat)
     if not path or not os.path.isfile(path):
-        return False, "Error: file not found."
+        return False, "Style file not found."
     try:
         with open(path, "r", encoding="utf-8-sig", newline="") as f:
             rows = list(csv.reader(f))
     except Exception as e:
-        return False, "Error reading file: %s" % e
+        return False, "Could not read the file: %s" % e
 
     start = 0
     header = ["name", "prompt", "negative_prompt"]
@@ -550,37 +638,46 @@ def move_style(folder, cat, name, delta):
             start = 1
     data = rows[start:]
 
-    # data-indices of the real style rows (no separators, no empty rows)
+    # Indexes of style rows, excluding separators and blank rows
     style_idx = [i for i, r in enumerate(data)
                  if r and (r[0] or "").strip() and not re.match(r"^-{2,}.*-{2,}$", (r[0] or "").strip())]
+    if [data[i][0].strip() for i in style_idx] != style_choices(cat):
+        return False, "The CSV changed. Click Reload and try again."
     pos = next((j for j, i in enumerate(style_idx) if (data[i][0] or "").strip() == name), None)
     if pos is None:
-        return False, "Style \"%s\" not found." % name
+        return False, "Stile \"%s\" not found." % name
     tgt = pos + delta
     if tgt < 0:
-        return False, "Already at the top."
+        return False, "Already at the beginning."
     if tgt >= len(style_idx):
-        return False, "Already at the bottom."
+        return False, "Already at the end."
 
-    i1, i2 = style_idx[pos], style_idx[tgt]
-    data[i1], data[i2] = data[i2], data[i1]
+    ordered = [data[i] for i in style_idx]
+    ordered.insert(tgt, ordered.pop(pos))
+    for i, row in zip(style_idx, ordered):
+        data[i] = row
 
     try:
         shutil.copy2(path, path + ".bak")
     except Exception:
         pass
+    temp_path = None
     try:
-        with open(path, "w", encoding="utf-8", newline="") as f:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                         dir=os.path.dirname(path), delete=False) as f:
+            temp_path = f.name
             w = csv.writer(f)
             w.writerow(header)
-            for r in data:
-                w.writerow(r)
+            w.writerows(data)
+        os.replace(temp_path, path)
     except Exception as e:
-        return False, "Error writing file: %s" % e
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+        return False, "Could not save the file: %s" % e
 
-    return True, "Style \"%s\" moved." % name
+    return True, "Stile \"%s\" moved." % name
 
-# ------------------------------------------------------------------ previews (thumbnails)
+# ------------------------------------------------------------------ style previews (thumbnails)
 def _safe(s):
     return re.sub(r"[^A-Za-z0-9_-]+", "_", s or "")
 
@@ -691,6 +788,13 @@ class ExtendedStyles(scripts.Script):
             gallery = gr.Gallery(value=gallery_items(c0), label="Style previews (click to select)",
                                  columns=4, height="auto", object_fit="cover", allow_preview=False,
                                  elem_id=gal_id)
+            gr.Markdown("Drag a thumbnail onto another to reorder styles in the CSV.")
+            sort_status = gr.Markdown("")
+            sort_trigger = gr.Button("Save order", elem_id=gal_id + "_sort")
+            sort_payload = gr.Textbox(visible=False)
+            gr.HTML(f"<style>#{gal_id}_sort {{ display: none; }} "
+                    f"#{gal_id} .se-drop-target {{ outline: 3px solid var(--color-accent, #4587ff); "
+                    "outline-offset: -3px; }</style>")
             slider_id = "es_size_slider_i2i" if is_img2img else "es_size_slider_t2i"
             # the slider is handled client-side (javascript/extended_styles.js) via localStorage
             gr.Slider(minimum=50, maximum=200, value=150, step=5,
@@ -705,7 +809,7 @@ class ExtendedStyles(scripts.Script):
 
             init_order, init_choice_vars = analyze_style(c0, s0)
             _s0 = STYLES.get(c0, {}).get(s0)
-            init_active = active_keys(_s0["pos"], _s0["neg"], {}) if _s0 else set()
+            init_active = active_keys(_s0["pos"], _s0["neg"], {}, _s0["menus"]) if _s0 else set()
 
             # one "slot" per position: a textbox + a menu, created together; only one is shown.
             # Nested fields start hidden if their branch is not the default-selected one.
@@ -985,7 +1089,7 @@ class ExtendedStyles(scripts.Script):
 
                 # move the selected style up/down (reorders the CSV, keeps the selection)
                 def on_move(f, ecat, ename, delta):
-                    ok, msg = move_style(f, ecat, ename, delta)
+                    ok, msg = move_style(ecat, ename, delta)
                     scan_styles(f)
                     cs = list(STYLES.keys())
                     ncat = ecat if ecat in STYLES else (cs[0] if cs else None)
@@ -1009,8 +1113,38 @@ class ExtendedStyles(scripts.Script):
                                inputs=[folder, edit_cat, edit_style], outputs=_move_outputs)
 
             # ---------------------------------------------------------- help / syntax
+            def on_gallery_move(f, c, selected, editing_cat, editing_style, payload):
+                ch = style_choices(c)
+                try:
+                    source, target, count = json.loads(payload)
+                    if (not all(type(i) is int for i in (source, target, count))
+                            or len(ch) != count or not 0 <= source < count or not 0 <= target < count
+                            or source == target):
+                        raise ValueError
+                except (ValueError, TypeError):
+                    return "The order is out of date. Click **Reload** and try again.", *[gr.update() for _ in range(3)]
+                ok, msg = move_style(c, ch[source], target - source)
+                if not ok:
+                    return msg, *[gr.update() for _ in range(3)]
+                scan_styles(f)
+                current = style_choices(c)
+                edit_update = gr.update(choices=current, value=editing_style) if editing_cat == c else gr.update()
+                return msg, gr.update(choices=current, value=selected), edit_update, gallery_items(c)
+
+            sort_trigger.click(
+                on_gallery_move, inputs=[folder, cat, style, edit_cat, edit_style, sort_payload],
+                outputs=[sort_status, style, edit_style, gallery],
+                _js=f"(f,c,s,ec,es,p) => [f,c,s,ec,es,gradioApp().querySelector('#{gal_id}').dataset.seOrder]",
+            )
+
             with gr.Accordion("Help / Placeholder syntax", open=False):
                 gr.Markdown(
+                    "**File-backed dropdown** — `{prompt_Pose=\"poses.txt\"}`\n\n"
+                    "Save `poses.txt` as UTF-8 next to the style CSV. Write one "
+                    "`Label = prompt text` entry per line, such as `Seated = sitting`. "
+                    "A line without `=` uses the same text as the label and prompt. "
+                    "File-backed menus and their options can contain nested placeholders. "
+                    "Click **Reload** after editing the file.\n\n"
                     "### Placeholder types (in the style text)\n\n"
                     "**1. Text field** — `{prompt_Name}`\n"
                     "A box to fill in. E.g. `a girl {prompt_Hair}` -> a *Hair* field.\n\n"
@@ -1050,13 +1184,13 @@ class ExtendedStyles(scripts.Script):
                 k = "_"
             text_vals.setdefault(k, m.group(2).strip())
 
-        new_pos = fill(s["pos"], text_vals, choice_index)
+        new_pos = fill(s["pos"], text_vals, choice_index, s["menus"])
         p.prompt = new_pos
         if getattr(p, "all_prompts", None):
             p.all_prompts = [new_pos for _ in p.all_prompts]
 
         if s.get("neg"):
-            filled_neg = fill(s["neg"], text_vals, choice_index)
+            filled_neg = fill(s["neg"], text_vals, choice_index, s["menus"])
             base_neg = (p.negative_prompt or "").strip()
             new_neg = (base_neg + (", " if base_neg and filled_neg else "") + filled_neg).strip()
             p.negative_prompt = new_neg
