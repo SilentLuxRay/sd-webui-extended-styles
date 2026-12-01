@@ -1,5 +1,19 @@
 # Extended Styles
 
+Styles can also use file-backed dropdowns, and you can drag carousel thumbnails to save a new style order in the category CSV.
+
+## File-backed dropdowns
+
+Use `{prompt_Pose="poses.txt"}` in a style. Save `poses.txt` in UTF-8 next to the style CSV, or use a relative subfolder such as `menus/poses.txt`.
+
+```text
+Seated = sitting
+Standing = standing
+Lying down = lying on a bed, bedroom
+```
+
+The label on the left appears in the dropdown. The text on the right goes into the prompt. A line without `=` uses the same text for both, and lines starting with `#` are comments. File-backed dropdowns can appear in branches, and their entries can contain nested placeholders. Click **Reload** after editing an options file.
+
 An extension for **Stable Diffusion WebUI Forge / Forge Neo / AUTOMATIC1111** that upgrades the
 built‑in *Styles* system with **multiple, named placeholders**.
 

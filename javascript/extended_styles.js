@@ -104,6 +104,77 @@
     }
 
     // ---------------- start ----------------
+    function hookSort(gid) {
+        var root = gradioApp();
+        var gallery = root.querySelector('#' + gid);
+        var trigger = root.querySelector('#' + gid + '_sort');
+        if (!gallery || !trigger || gallery.dataset.seSortHooked) return;
+        var button = trigger.matches('button') ? trigger : trigger.querySelector('button');
+        if (!button) return;
+        gallery.dataset.seSortHooked = '1';
+        trigger.hidden = true;
+
+        function tiles() {
+            return Array.from(gallery.querySelectorAll('.grid-container button'))
+                .filter(function (button) { return button.querySelector('img'); });
+        }
+        function tileAt(event) {
+            return event.target.closest('.grid-container button');
+        }
+        function enableDrag() {
+            tiles().forEach(function (tile) { tile.draggable = true; });
+        }
+
+        var source = null;
+        var dragItems = [];
+        var marked = null;
+        function mark(tile) {
+            if (marked) marked.classList.remove('se-drop-target');
+            marked = tile;
+            if (marked) marked.classList.add('se-drop-target');
+        }
+        gallery.addEventListener('dragstart', function (event) {
+            var tile = tileAt(event);
+            dragItems = tiles();
+            if (!dragItems.includes(tile)) return;
+            source = tile;
+            event.dataTransfer.effectAllowed = 'move';
+            event.dataTransfer.setData('text/plain', 'style');
+        });
+        gallery.addEventListener('dragover', function (event) {
+            var tile = tileAt(event);
+            if (!source || tile === source || !tiles().includes(tile)) {
+                mark(null);
+                return;
+            }
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'move';
+            if (tile !== marked) mark(tile);
+        });
+        gallery.addEventListener('dragleave', function (event) {
+            if (!gallery.contains(event.relatedTarget)) mark(null);
+        });
+        gallery.addEventListener('drop', function (event) {
+            if (!source) return;
+            event.preventDefault();
+            var items = tiles();
+            var from = items.indexOf(source);
+            var to = items.indexOf(tileAt(event));
+            source = null;
+            mark(null);
+            if (from < 0 || to < 0 || from === to) return;
+            if (items.length !== dragItems.length || items.some(function (item, i) { return item !== dragItems[i]; })) return;
+            gallery.dataset.seOrder = JSON.stringify([from, to, items.length]);
+            button.click();
+        });
+        gallery.addEventListener('dragend', function () {
+            source = null;
+            mark(null);
+        });
+        new MutationObserver(enableDrag).observe(gallery, { childList: true, subtree: true });
+        enableDrag();
+    }
+
     function init() {
         var v = getSize();
         Object.keys(TABS).forEach(function (k) {
@@ -113,6 +184,7 @@
             hookSlider(t.sid, t.gid);
             hideNumberBox(t.sid);
             hookNsfw(t.cb, t.gid);
+            hookSort(t.gid);
         });
     }
 
